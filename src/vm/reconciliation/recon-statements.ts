@@ -38,7 +38,7 @@ export const useReconStatementsStore = defineStore('recon-statements', {
     async load() {
       this.loading = true
       try {
-        // TODO: 接入 /recon/statement/list
+        // TODO: 接入 /erp/recon/statement/list
         this.list = this._mockStatements()
       } finally {
         this.loading = false
@@ -50,7 +50,7 @@ export const useReconStatementsStore = defineStore('recon-statements', {
       this.showUpload = true
     },
     async submitUpload() {
-      // TODO: 调用 /recon/statement/upload，multipart/form-data
+      // TODO: 调用 /erp/recon/statement/upload，multipart/form-data
       if (!this.form.file) throw new Error('请先选择要上传的 PDF 文件')
       this.showUpload = false
       await this.load()

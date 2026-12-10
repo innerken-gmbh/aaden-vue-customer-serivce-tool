@@ -195,6 +195,8 @@ export const useReconTransactionsStore = defineStore('recon-transactions', {
     },
     async submitUpload() {
       // 上传对账单并刷新列表（起止日期由后端 AI 自动识别）
+      // 防连点：AI 解析要一分钟左右，期间再提交一次会再导入一份（12-09 同一份传了三次）
+      if (this.uploading) throw new Error('正在上传解析中，请稍候')
       if (!this.form.accountId || !this.form.file) throw new Error('请完善上传信息')
       const fd = new FormData()
       fd.append('accountId', String(this.form.accountId))
@@ -202,7 +204,14 @@ export const useReconTransactionsStore = defineStore('recon-transactions', {
       fd.append('file', this.form.file as File)
       this.uploading = true
       try {
-        await uploadStatement(fd)
+        const res = await uploadStatement(fd)
+        if (res.duplicateOfExisting) {
+          window.$message?.info?.(`这个文件已经导入过了（${res.statement.name}），没有重复导入`)
+        } else if (res.replacedStatements?.length) {
+          window.$message?.info?.(
+            `替换了同期的旧对账单「${res.replacedStatements.map(s => s.name).join('、')}」，沿用了 ${res.carriedOverTransactions} 笔已做好的内容`,
+          )
+        }
         this.showUpload = false
         await this.load()
       } finally {
@@ -231,7 +240,12 @@ export const useReconTransactionsStore = defineStore('recon-transactions', {
       this.uploading = true
       try {
         const resp = await batchUploadAttachments(fd)
-        this.batchPreview = (resp.items || []).map(it => ({ ...it, fileName: undefined }))
+        // AI 给 0 / 负数当没匹配上（后端也已经置空，这里兜底）
+        this.batchPreview = (resp.items || []).map(it => ({
+          ...it,
+          fileName: undefined,
+          matchedTransactionId: it.matchedTransactionId && it.matchedTransactionId > 0 ? it.matchedTransactionId : null,
+        }))
         if (!resp.items || resp.items.length === 0) {
           window.$message?.info?.('未识别到任何可用的票据，请检查文件内容或稍后重试')
         } else {
@@ -246,28 +260,37 @@ export const useReconTransactionsStore = defineStore('recon-transactions', {
     async applyBatchAttachments() {
       // 构建确认后的映射，只提交已选择交易的项目
       const items = this.batchPreview
-        .filter(it => Number.isFinite(it.matchedTransactionId as any))
+        // 0 不算匹配（原来 Number.isFinite(0) 为真，0 被当成流水 id 提交，整批失败）
+        .filter(it => typeof it.matchedTransactionId === 'number' && it.matchedTransactionId > 0)
         .map(it => ({
           transactionId: it.matchedTransactionId as number,
           fileUrl: it.fileUrl,
           fileName: it.fileName ?? undefined,
-            categoryNote: it.categoryNote ?? undefined,
+          categoryNote: it.categoryNote ?? undefined,
         }))
       if (items.length === 0) throw new Error('请先为至少一个文件选择对应的流水条目')
       this.applying = true
       try {
-        const payload: ApplyAttachmentsRequestDTO = { items }
+        const payload: ApplyAttachmentsRequestDTO = { statementId: this.batchStatementId, items }
         const res = await applyAttachments(payload)
-        const updated = res.items || []
-        // 将返回的交易更新进列表
-        updated.forEach(u => {
+        // 后端逐条入库：成功的更新进列表、移出预览；失败的留在预览里，原因一起报出来
+        const ok = res.items.filter(r => r.success && r.transaction)
+        ok.forEach(r => {
+          const u = r.transaction as BankTransactionDTO
           const idx = this.list.findIndex(t => t.id === u.id)
           if (idx >= 0) this.list.splice(idx, 1, u)
           else this.list.unshift(u)
         })
-        // 清空预览
-        this.batchPreview = []
-        window.$message?.success?.(`已应用 ${updated.length} 个附件映射`)
+        const okUrls = new Set(ok.map(r => r.fileUrl))
+        this.batchPreview = this.batchPreview.filter(it => !okUrls.has(it.fileUrl))
+        const failed = res.items.filter(r => !r.success)
+        if (failed.length > 0) {
+          throw new Error(
+            `已入库 ${res.successCount} 条，失败 ${res.failureCount} 条：` +
+              failed.map(f => `#${f.transactionId} ${f.reason || '未知原因'}`).join('；'),
+          )
+        }
+        window.$message?.success?.(`已应用 ${res.successCount} 个附件映射`)
       } finally {
         this.applying = false
       }
